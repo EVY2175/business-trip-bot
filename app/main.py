@@ -22,7 +22,7 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
+from app.states.trip import TripForm
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import CallbackQuery, Message
 from dotenv import load_dotenv
@@ -45,32 +45,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 # Если переменная не указана, бот будет работать напрямую.
 PROXY_URL = os.getenv("PROXY_URL")
 
-
-class TripForm(StatesGroup):
-    """
-    Набор состояний сценария создания командировки.
-
-    Состояния:
-        waiting_for_city:
-            ожидание названия города;
-
-        waiting_for_dates:
-            ожидание периода поездки;
-
-        waiting_for_confirmation:
-            ожидание подтверждения введённых данных.
-    """
-
-    waiting_for_city = State()
-    waiting_for_dates = State()
-    waiting_for_confirmation = State()
-
-
-# Создаём Dispatcher и подключаем временное хранилище состояний.
-# MemoryStorage хранит данные только до перезапуска приложения.
-# Позднее его можно заменить на RedisStorage.
 dispatcher = Dispatcher(storage=MemoryStorage())
-
 
 def parse_trip_dates(text: str) -> tuple[datetime, datetime] | None:
     """
