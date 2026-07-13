@@ -15,14 +15,12 @@ Business Trip Guide
 import asyncio
 import logging
 import os
-import re
 from datetime import datetime
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
-from app.states.trip import TripForm
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import CallbackQuery, Message
 from dotenv import load_dotenv
@@ -31,6 +29,8 @@ from app.keyboards.inline import (
     confirmation_keyboard,
     main_keyboard,
 )
+from app.states.trip import TripForm
+from app.utils.validators import parse_trip_dates
 
 
 # Загружаем переменные окружения из файла .env.
@@ -45,67 +45,9 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 # Если переменная не указана, бот будет работать напрямую.
 PROXY_URL = os.getenv("PROXY_URL")
 
+
+# Создаём Dispatcher и подключаем временное хранилище состояний.
 dispatcher = Dispatcher(storage=MemoryStorage())
-
-def parse_trip_dates(text: str) -> tuple[datetime, datetime] | None:
-    """
-    Разбирает введённый пользователем период командировки.
-
-    Поддерживаемый формат:
-        17.07.2026-19.07.2026
-
-    Также поддерживаются длинное и короткое тире.
-
-    Аргументы:
-        text:
-            строка, введённая пользователем.
-
-    Возвращает:
-        Кортеж из даты начала и даты окончания.
-
-        Если строка имеет неверный формат или дата окончания
-        раньше даты начала, возвращается None.
-    """
-
-    # Удаляем пробелы и заменяем разные виды тире
-    # на обычный дефис.
-    cleaned_text = (
-        text.strip()
-        .replace("—", "-")
-        .replace("–", "-")
-        .replace(" ", "")
-    )
-
-    # Проверяем соответствие строки ожидаемому формату.
-    match = re.fullmatch(
-        r"(\d{2}\.\d{2}\.\d{4})-(\d{2}\.\d{2}\.\d{4})",
-        cleaned_text,
-    )
-
-    if not match:
-        return None
-
-    try:
-        # Преобразуем текстовые значения в объекты datetime.
-        start_date = datetime.strptime(
-            match.group(1),
-            "%d.%m.%Y",
-        )
-        end_date = datetime.strptime(
-            match.group(2),
-            "%d.%m.%Y",
-        )
-
-    except ValueError:
-        # Сюда попадём, если пользователь ввёл
-        # несуществующую дату, например 32.13.2026.
-        return None
-
-    # Дата окончания не может быть раньше даты начала.
-    if end_date < start_date:
-        return None
-
-    return start_date, end_date
 
 
 @dispatcher.message(CommandStart())
