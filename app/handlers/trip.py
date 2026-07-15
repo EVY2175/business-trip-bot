@@ -4,8 +4,9 @@
 
 Назначение:
 Модуль содержит весь диалог создания командировки:
-ввод и проверку города, ввод дат, подтверждение,
-изменение данных и отмену сценария.
+ввод и проверку города, выбор населённого пункта,
+ввод дат, подтверждение, изменение данных
+и отмену сценария.
 
 Проект:
 Business Trip Guide
@@ -20,29 +21,35 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 from dotenv import load_dotenv
 
+from app.clients.nominatim_client import NominatimClient
+from app.keyboards.city_selection import (
+    build_city_selection_keyboard,
+)
 from app.keyboards.inline import (
     confirmation_keyboard,
     main_keyboard,
+)
+from app.models.location import CityLocation
+from app.services.city_search_service import (
+    CityAmbiguousError,
+    CityNotFoundError,
+    CitySearchService,
 )
 from app.services.geocoder import (
     GeocoderError,
     NominatimGeocoder,
 )
-from app.services.trip_service import (
-    CityNotFoundError,
-    TripService,
-)
+from app.services.trip_service import TripService
 from app.states.trip import TripForm
 from app.utils.validators import parse_trip_dates
 
 
-# Загружаем переменные окружения из файла .env.
+# Загружаем настройки приложения из файла .env.
 load_dotenv()
 
 
-# Создаём геокодер для поиска населённых пунктов
-# и получения их координат через Nominatim.
-geocoder = NominatimGeocoder(
+# Создаём HTTP-клиент Nominatim.
+nominatim_client = NominatimClient(
     base_url=os.getenv(
         "NOMINATIM_BASE_URL",
         "https://nominatim.openstreetmap.org",
@@ -55,16 +62,66 @@ geocoder = NominatimGeocoder(
 )
 
 
-# Создаём сервис командировок.
-# Telegram-обработчики обращаются к нему вместо прямой
-# работы с внешним API Nominatim.
-trip_service = TripService(
+# Создаём сервис геокодирования.
+geocoder = NominatimGeocoder(
+    client=nominatim_client,
+)
+
+
+# Создаём сервис международного поиска городов.
+city_search_service = CitySearchService(
     geocoder=geocoder,
+)
+
+
+# Создаём сервис управления командировками.
+trip_service = TripService(
+    city_search_service=city_search_service,
 )
 
 
 # Создаём отдельный роутер сценария командировки.
 router = Router(name="trip")
+
+
+async def save_selected_city(
+    state: FSMContext,
+    city: CityLocation,
+) -> None:
+    """
+    Сохраняет выбранный населённый пункт в FSM.
+
+    После сохранения переводит пользователя
+    к этапу ввода дат командировки.
+    """
+
+    # Получаем уже сохранённые данные сценария.
+    data = await state.get_data()
+
+    # Удаляем временный список кандидатов.
+    data.pop("city_candidates", None)
+
+    # Сохраняем полные сведения о выбранном городе.
+    await state.set_data(
+        {
+            **data,
+            "city": city.name,
+            "city_display_name": city.display_name,
+            "country": city.country,
+            "country_code": city.country_code,
+            "region": city.region,
+            "latitude": city.latitude,
+            "longitude": city.longitude,
+            "location_type": city.location_type,
+            "osm_id": city.osm_id,
+            "osm_type": city.osm_type,
+        }
+    )
+
+    # Переходим к этапу ввода дат.
+    await state.set_state(
+        TripForm.waiting_for_dates
+    )
 
 
 @router.callback_query(F.data == "new_trip")
@@ -74,24 +131,19 @@ async def new_trip_handler(
 ) -> None:
     """
     Начинает создание новой командировки.
-
-    Очищает старые данные FSM и переводит пользователя
-    в состояние ожидания города назначения.
     """
 
-    # Закрываем индикатор ожидания inline-кнопки.
     await callback.answer()
-
-    # Очищаем возможный незавершённый сценарий.
     await state.clear()
-
-    # Переходим к ожиданию названия города.
     await state.set_state(TripForm.waiting_for_city)
 
     if callback.message:
         await callback.message.answer(
             "Введите город назначения.\n\n"
-            "Например: Нижний Новгород"
+            "Можно указать страну, например:\n"
+            "• Санкт-Петербург, Россия\n"
+            "• Санкт-Петербург, США\n"
+            "• Paris France"
         )
 
 
@@ -104,21 +156,18 @@ async def city_handler(
     state: FSMContext,
 ) -> None:
     """
-    Проверяет введённый город через TripService.
+    Проверяет введённый населённый пункт.
 
-    При успешном поиске сохраняет название города,
-    полное описание, координаты и идентификаторы OSM.
+    При одном результате переходит к вводу дат.
+    При нескольких вариантах предлагает выбор.
     """
 
-    # Получаем и очищаем пользовательский ввод.
-    city_name = message.text.strip()
+    city_query = message.text.strip()
 
     try:
-        # Ищем город через слой бизнес-логики.
-        city = await trip_service.find_city(city_name)
+        city = await trip_service.find_city(city_query)
 
     except ValueError:
-        # Такая ошибка возникает при слишком коротком названии.
         await message.answer(
             "Название города слишком короткое.\n\n"
             "Введите минимум два символа."
@@ -126,35 +175,49 @@ async def city_handler(
         return
 
     except CityNotFoundError:
-        # Nominatim не нашёл подходящий населённый пункт.
         await message.answer(
             "❌ Такой город не найден.\n\n"
-            "Проверьте написание и попробуйте ещё раз."
+            "Проверьте написание и при необходимости "
+            "укажите страну.\n\n"
+            "Примеры:\n"
+            "• Санкт-Петербург, Россия\n"
+            "• Санкт-Петербург, США\n"
+            "• Paris France"
+        )
+        return
+
+    except CityAmbiguousError as error:
+        await state.update_data(
+            city_candidates=[
+                candidate.to_dict()
+                for candidate in error.candidates
+            ]
+        )
+
+        await state.set_state(
+            TripForm.waiting_for_city_selection
+        )
+
+        await message.answer(
+            "Найдено несколько подходящих вариантов.\n\n"
+            "Выберите нужный населённый пункт:",
+            reply_markup=build_city_selection_keyboard(
+                error.candidates
+            ),
         )
         return
 
     except GeocoderError:
-        # Не завершаем сценарий при временной сетевой ошибке.
         await message.answer(
             "⚠️ Сервис поиска городов временно недоступен.\n\n"
             "Попробуйте повторить запрос немного позже."
         )
         return
 
-    # Сохраняем нормализованные сведения о городе.
-    # Эти данные позже потребуются погодному сервису,
-    # поиску ресторанов и достопримечательностей.
-    await state.update_data(
-        city=city.name,
-        city_display_name=city.display_name,
-        latitude=city.latitude,
-        longitude=city.longitude,
-        osm_id=city.osm_id,
-        osm_type=city.osm_type,
+    await save_selected_city(
+        state=state,
+        city=city,
     )
-
-    # Переходим к этапу ввода дат.
-    await state.set_state(TripForm.waiting_for_dates)
 
     await message.answer(
         "✅ Город найден.\n\n"
@@ -164,6 +227,87 @@ async def city_handler(
         "Введите даты командировки в формате:\n"
         "17.07.2026-19.07.2026"
     )
+
+
+@router.callback_query(
+    TripForm.waiting_for_city_selection,
+    F.data.startswith("select_city:"),
+)
+async def select_city_handler(
+    callback: CallbackQuery,
+    state: FSMContext,
+) -> None:
+    """
+    Обрабатывает выбор населённого пункта
+    из списка найденных вариантов.
+    """
+
+    await callback.answer()
+
+    try:
+        candidate_index = int(
+            callback.data.split(":", maxsplit=1)[1]
+        )
+    except (
+        AttributeError,
+        IndexError,
+        ValueError,
+    ):
+        if callback.message:
+            await callback.message.answer(
+                "Не удалось определить выбранный город.\n\n"
+                "Начните создание командировки заново."
+            )
+        await state.clear()
+        return
+
+    data = await state.get_data()
+    candidates_data = data.get("city_candidates", [])
+
+    if not isinstance(candidates_data, list):
+        candidates_data = []
+
+    if not 0 <= candidate_index < len(candidates_data):
+        if callback.message:
+            await callback.message.answer(
+                "Список найденных городов устарел.\n\n"
+                "Начните создание командировки заново."
+            )
+        await state.clear()
+        return
+
+    try:
+        selected_city = CityLocation.from_dict(
+            candidates_data[candidate_index]
+        )
+    except (
+        KeyError,
+        TypeError,
+        ValueError,
+    ):
+        if callback.message:
+            await callback.message.answer(
+                "Не удалось обработать выбранный город.\n\n"
+                "Начните создание командировки заново."
+            )
+        await state.clear()
+        return
+
+    await save_selected_city(
+        state=state,
+        city=selected_city,
+    )
+
+    if callback.message:
+        await callback.message.answer(
+            "✅ Город выбран.\n\n"
+            f"📍 {selected_city.display_name}\n"
+            f"📌 Координаты: "
+            f"{selected_city.latitude:.5f}, "
+            f"{selected_city.longitude:.5f}\n\n"
+            "Введите даты командировки в формате:\n"
+            "17.07.2026-19.07.2026"
+        )
 
 
 @router.message(
@@ -178,7 +322,6 @@ async def dates_handler(
     Проверяет и сохраняет даты командировки.
     """
 
-    # Передаём текст отдельному валидатору дат.
     parsed_dates = parse_trip_dates(message.text)
 
     if not parsed_dates:
@@ -192,28 +335,40 @@ async def dates_handler(
 
     start_date, end_date = parsed_dates
 
-    # Сохраняем даты в формате ISO.
     await state.update_data(
         start_date=start_date.strftime("%Y-%m-%d"),
         end_date=end_date.strftime("%Y-%m-%d"),
     )
 
-    # Получаем ранее сохранённые сведения о городе.
     data = await state.get_data()
 
     city = data["city"]
     city_display_name = data["city_display_name"]
+    country = data.get("country", "")
+    region = data.get("region", "")
     latitude = data["latitude"]
     longitude = data["longitude"]
 
-    # Переходим к подтверждению данных.
     await state.set_state(
         TripForm.waiting_for_confirmation
+    )
+
+    region_line = (
+        f"🗺 Регион: {region}\n"
+        if region
+        else ""
+    )
+    country_line = (
+        f"🌍 Страна: {country}\n"
+        if country
+        else ""
     )
 
     await message.answer(
         "Проверьте данные командировки:\n\n"
         f"📍 Город: {city}\n"
+        f"{region_line}"
+        f"{country_line}"
         f"🗺 Полное название: {city_display_name}\n"
         f"📌 Координаты: {latitude:.5f}, {longitude:.5f}\n"
         f"📅 Начало: {start_date.strftime('%d.%m.%Y')}\n"
@@ -237,14 +392,14 @@ async def confirm_trip_handler(
 
     await callback.answer()
 
-    # Получаем все данные текущего сценария.
     data = await state.get_data()
 
     city = data["city"]
+    country = data.get("country", "")
+    region = data.get("region", "")
     latitude = data["latitude"]
     longitude = data["longitude"]
 
-    # Преобразуем даты из ISO-формата.
     start_date = datetime.strptime(
         data["start_date"],
         "%Y-%m-%d",
@@ -254,13 +409,25 @@ async def confirm_trip_handler(
         "%Y-%m-%d",
     )
 
-    # Очищаем FSM после завершения сценария.
     await state.clear()
+
+    region_line = (
+        f"🗺 {region}\n"
+        if region
+        else ""
+    )
+    country_line = (
+        f"🌍 {country}\n"
+        if country
+        else ""
+    )
 
     if callback.message:
         await callback.message.answer(
             "✅ Командировка сохранена.\n\n"
             f"📍 {city}\n"
+            f"{region_line}"
+            f"{country_line}"
             f"📌 {latitude:.5f}, {longitude:.5f}\n"
             f"📅 {start_date.strftime('%d.%m.%Y')} — "
             f"{end_date.strftime('%d.%m.%Y')}\n\n"
@@ -283,12 +450,35 @@ async def change_city_handler(
 
     await callback.answer()
 
-    # Возвращаемся в состояние ожидания города.
+    data = await state.get_data()
+
+    city_keys = {
+        "city",
+        "city_display_name",
+        "city_candidates",
+        "country",
+        "country_code",
+        "region",
+        "latitude",
+        "longitude",
+        "location_type",
+        "osm_id",
+        "osm_type",
+    }
+
+    filtered_data = {
+        key: value
+        for key, value in data.items()
+        if key not in city_keys
+    }
+
+    await state.set_data(filtered_data)
     await state.set_state(TripForm.waiting_for_city)
 
     if callback.message:
         await callback.message.answer(
-            "Введите новое название города:"
+            "Введите новое название города.\n\n"
+            "При необходимости укажите страну:"
         )
 
 
@@ -305,8 +495,6 @@ async def change_dates_handler(
     """
 
     await callback.answer()
-
-    # Возвращаемся в состояние ожидания дат.
     await state.set_state(TripForm.waiting_for_dates)
 
     if callback.message:
@@ -326,8 +514,6 @@ async def cancel_handler(
     """
 
     await callback.answer()
-
-    # Удаляем временные данные сценария.
     await state.clear()
 
     if callback.message:

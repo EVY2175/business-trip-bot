@@ -1,205 +1,198 @@
-"""Сервис геокодирования городов через OpenStreetMap Nominatim."""
+"""
+=========================================================
+Сервис геокодирования населённых пунктов
 
-from dataclasses import dataclass
+Назначение:
+Преобразование необработанных ответов Nominatim
+во внутренние модели CityLocation.
+
+Проект:
+Business Trip Guide
+=========================================================
+"""
+
 from typing import Any
 
-import aiohttp
-from aiohttp_socks import ProxyConnector
-
-
-@dataclass(slots=True, frozen=True)
-class CityLocation:
-    """Нормализованные сведения о найденном городе."""
-
-    # Название населённого пункта в том виде, как его вернул источник.
-    name: str
-
-    # Полное отображаемое название, включая регион и страну.
-    display_name: str
-
-    # Географическая широта.
-    latitude: float
-
-    # Географическая долгота.
-    longitude: float
-
-    # Тип населённого пункта: city, town, village и т. п.
-    location_type: str
-
-    # Внешний идентификатор объекта OpenStreetMap.
-    osm_id: int
-
-    # Тип объекта OpenStreetMap: node, way или relation.
-    osm_type: str
+from app.clients.nominatim_client import (
+    NominatimClient,
+    NominatimClientError,
+    NominatimNetworkError,
+)
+from app.models.location import CityLocation
 
 
 class GeocoderError(Exception):
-    """Базовая ошибка сервиса геокодирования."""
+    """
+    Базовая ошибка сервиса геокодирования.
+    """
 
 
 class GeocoderNetworkError(GeocoderError):
-    """Ошибка подключения к Nominatim."""
+    """
+    Ошибка подключения к геокодирующему API.
+    """
 
 
 class GeocoderResponseError(GeocoderError):
-    """Ошибка или неожиданный ответ Nominatim."""
+    """
+    Ошибка обработки ответа геокодирующего API.
+    """
 
 
 class NominatimGeocoder:
-    """Асинхронный клиент геокодирования через Nominatim."""
+    """
+    Сервис геокодирования через Nominatim.
+
+    HTTP-запросы выполняет NominatimClient.
+    Данный класс только проверяет и преобразует данные.
+    """
+
+    # Типы объектов, которые считаются населёнными пунктами.
+    _ALLOWED_LOCATION_TYPES = {
+        "city",
+        "town",
+        "village",
+        "municipality",
+        "hamlet",
+    }
 
     def __init__(
         self,
-        base_url: str,
-        user_agent: str,
-        proxy_url: str | None = None,
-        timeout_seconds: int = 20,
+        client: NominatimClient,
     ) -> None:
-        """Сохраняет параметры подключения к сервису."""
+        """
+        Создаёт сервис с готовым HTTP-клиентом.
+        """
 
-        # Убираем завершающий слеш, чтобы корректно формировать URL.
-        self._base_url = base_url.rstrip("/")
-
-        # User-Agent идентифицирует наше приложение для Nominatim.
-        self._user_agent = user_agent
-
-        # Прокси используется на локальном компьютере через Hiddify.
-        # На сервере значение можно оставить пустым.
-        self._proxy_url = proxy_url
-
-        # Тайм-аут предотвращает бесконечное ожидание ответа.
-        self._timeout = aiohttp.ClientTimeout(total=timeout_seconds)
-
-    def _create_connector(self) -> aiohttp.BaseConnector:
-        """Создаёт сетевой коннектор с прокси или без него."""
-
-        if self._proxy_url:
-            # ProxyConnector поддерживает SOCKS5-прокси Hiddify.
-            return ProxyConnector.from_url(self._proxy_url)
-
-        # При отсутствии прокси используется обычное HTTPS-соединение.
-        return aiohttp.TCPConnector()
+        self._client = client
 
     async def search_city(
         self,
         query: str,
-        country_code: str = "ru",
-        limit: int = 5,
+        country_code: str | None = None,
+        limit: int = 10,
     ) -> list[CityLocation]:
-        """Ищет населённые пункты по введённому пользователем названию."""
+        """
+        Выполняет поиск населённых пунктов по всему миру.
 
-        # Очищаем ввод от лишних пробелов.
+        Ограничение по стране применяется только тогда,
+        когда country_code передан явно.
+        """
+
         normalized_query = query.strip()
 
         if len(normalized_query) < 2:
             raise ValueError(
-                "Название города должно содержать минимум два символа."
+                "Название города должно содержать "
+                "минимум два символа."
             )
 
-        # Ограничиваем количество вариантов разумным диапазоном.
-        safe_limit = max(1, min(limit, 10))
-
-        # Параметры официального Search API Nominatim.
-        params = {
-            "q": normalized_query,
-            "format": "jsonv2",
-            "addressdetails": 1,
-            "limit": safe_limit,
-            "countrycodes": country_code,
-            "accept-language": "ru",
-        }
-
-        # Идентифицирующий заголовок обязателен при работе
-        # с публичным сервером Nominatim.
-        headers = {
-            "User-Agent": self._user_agent,
-            "Accept": "application/json",
-        }
-
-        connector = self._create_connector()
-
         try:
-            # Создаём отдельную HTTP-сессию для выполнения запроса.
-            async with aiohttp.ClientSession(
-                connector=connector,
-                timeout=self._timeout,
-                headers=headers,
-            ) as session:
-                async with session.get(
-                    f"{self._base_url}/search",
-                    params=params,
-                ) as response:
-                    if response.status != 200:
-                        response_text = await response.text()
+            payload = await self._client.search(
+                query=normalized_query,
+                country_code=country_code,
+                limit=limit,
+                language="ru",
+            )
 
-                        raise GeocoderResponseError(
-                            "Nominatim вернул ошибку "
-                            f"{response.status}: {response_text[:300]}"
-                        )
-
-                    payload: Any = await response.json()
-
-        except GeocoderResponseError:
-            # Наши собственные ошибки передаём выше без изменения.
-            raise
-
-        except (
-            aiohttp.ClientError,
-            TimeoutError,
-            OSError,
-        ) as error:
+        except NominatimNetworkError as error:
             raise GeocoderNetworkError(
                 f"Не удалось подключиться к Nominatim: {error}"
             ) from error
 
-        if not isinstance(payload, list):
+        except NominatimClientError as error:
             raise GeocoderResponseError(
-                "Nominatim вернул данные в неожиданном формате."
-            )
+                f"Nominatim вернул некорректный ответ: {error}"
+            ) from error
 
         locations: list[CityLocation] = []
 
         for item in payload:
-            # Пропускаем повреждённые или неполные элементы ответа.
-            if not isinstance(item, dict):
-                continue
+            location = self._parse_location(
+                item=item,
+                fallback_name=normalized_query,
+            )
 
-            try:
-                address = item.get("address") or {}
-
-                # В разных объектах название населённого пункта
-                # может находиться в разных полях.
-                name = (
-                    address.get("city")
-                    or address.get("town")
-                    or address.get("village")
-                    or address.get("municipality")
-                    or item.get("name")
-                    or normalized_query
-                )
-
-                location = CityLocation(
-                    name=str(name),
-                    display_name=str(item["display_name"]),
-                    latitude=float(item["lat"]),
-                    longitude=float(item["lon"]),
-                    location_type=str(
-                        item.get("addresstype")
-                        or item.get("type")
-                        or "unknown"
-                    ),
-                    osm_id=int(item["osm_id"]),
-                    osm_type=str(item["osm_type"]),
-                )
-
-            except (
-                KeyError,
-                TypeError,
-                ValueError,
-            ):
-                # Один некорректный объект не должен ломать весь поиск.
-                continue
-
-            locations.append(location)
+            if location is not None:
+                locations.append(location)
 
         return locations
+
+    @classmethod
+    def _parse_location(
+        cls,
+        item: dict[str, Any],
+        fallback_name: str,
+    ) -> CityLocation | None:
+        """
+        Преобразует один ответ Nominatim в CityLocation.
+
+        Точки интереса, улицы, здания, магазины и салоны
+        отбрасываются.
+        """
+
+        try:
+            location_type = str(
+                item.get("addresstype")
+                or item.get("type")
+                or ""
+            ).lower()
+
+            if location_type not in cls._ALLOWED_LOCATION_TYPES:
+                return None
+
+            address = item.get("address") or {}
+
+            if not isinstance(address, dict):
+                return None
+
+            name = (
+                item.get("name")
+                or address.get("city")
+                or address.get("town")
+                or address.get("village")
+                or address.get("municipality")
+                or address.get("hamlet")
+                or fallback_name
+            )
+
+            country = str(
+                address.get("country")
+                or ""
+            )
+
+            country_code = str(
+                address.get("country_code")
+                or ""
+            ).upper()
+
+            # Nominatim использует разные поля для регионов
+            # в зависимости от страны и структуры адреса.
+            region = str(
+                address.get("state")
+                or address.get("region")
+                or address.get("state_district")
+                or address.get("province")
+                or address.get("county")
+                or ""
+            )
+
+            return CityLocation(
+                name=str(name),
+                display_name=str(item["display_name"]),
+                country=country,
+                country_code=country_code,
+                region=region,
+                latitude=float(item["lat"]),
+                longitude=float(item["lon"]),
+                location_type=location_type,
+                osm_id=int(item["osm_id"]),
+                osm_type=str(item["osm_type"]),
+            )
+
+        except (
+            KeyError,
+            TypeError,
+            ValueError,
+        ):
+            return None
