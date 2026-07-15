@@ -17,15 +17,15 @@ from datetime import date
 
 from dotenv import load_dotenv
 
+
 from app.services.weather import (
     OpenMeteoWeatherService,
     WeatherServiceError,
 )
-
+from app.clients.open_meteo_client import OpenMeteoClient
 
 # Загружаем локальные настройки проекта из файла .env.
 load_dotenv()
-
 
 async def main() -> None:
     """
@@ -33,14 +33,18 @@ async def main() -> None:
     и выводит прогноз по дням.
     """
 
-    # Создаём погодный сервис.
-    # При наличии PROXY_URL запросы будут идти через Hiddify.
-    weather_service = OpenMeteoWeatherService(
+    # Создаём HTTP-клиент Open-Meteo.
+    open_meteo_client = OpenMeteoClient(
         base_url=os.getenv(
             "OPEN_METEO_BASE_URL",
             "https://api.open-meteo.com/v1",
         ),
         proxy_url=os.getenv("PROXY_URL"),
+    )
+
+    # Создаём погодный сервис.
+    weather_service = OpenMeteoWeatherService(
+        client=open_meteo_client,
     )
 
     try:
@@ -53,11 +57,8 @@ async def main() -> None:
         )
 
     except WeatherServiceError as error:
-        # Показываем понятное сообщение,
-        # если Open-Meteo недоступен или вернул ошибку.
         print(f"Ошибка погодного сервиса: {error}")
         return
-
     # Выводим прогноз отдельно для каждого дня.
     for forecast in forecasts:
         print()

@@ -16,7 +16,12 @@ from app.clients.nominatim_client import (
     NominatimNetworkError,
     NominatimResponseError,
 )
-
+from app.clients.open_meteo_client import (
+    OpenMeteoClient,
+    OpenMeteoClientError,
+    OpenMeteoNetworkError,
+    OpenMeteoResponseError,
+)
 
 # Перечисляем публичные компоненты пакета app.clients.
 __all__ = [
@@ -24,4 +29,9 @@ __all__ = [
     "NominatimClientError",
     "NominatimNetworkError",
     "NominatimResponseError",
+    "OpenMeteoClient",
+    "OpenMeteoClientError",
+    "OpenMeteoNetworkError",
+    "OpenMeteoResponseError",
+
 ]

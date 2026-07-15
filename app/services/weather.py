@@ -3,9 +3,9 @@
 Сервис прогноза погоды
 
 Назначение:
-Получение прогноза погоды через Open-Meteo,
+Получение прогноза погоды через OpenMeteoClient,
 проверка ответа API и преобразование данных
-в удобные внутренние модели приложения.
+во внутренние модели приложения.
 
 Проект:
 Business Trip Guide
@@ -16,39 +16,17 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Any
 
-import aiohttp
-from aiohttp_socks import ProxyConnector
+from app.clients.open_meteo_client import (
+    OpenMeteoClient,
+    OpenMeteoNetworkError,
+    OpenMeteoResponseError,
+)
 
 
 @dataclass(slots=True, frozen=True)
 class DailyWeather:
     """
     Прогноз погоды на один календарный день.
-
-    Атрибуты:
-        forecast_date:
-            Дата прогноза.
-
-        weather_code:
-            Числовой код погодных условий WMO.
-
-        condition:
-            Понятное человеку описание погоды.
-
-        temperature_max:
-            Максимальная температура воздуха за день.
-
-        temperature_min:
-            Минимальная температура воздуха за день.
-
-        precipitation_probability:
-            Максимальная вероятность осадков в процентах.
-
-        precipitation_sum:
-            Суммарное количество осадков в миллиметрах.
-
-        wind_speed_max:
-            Максимальная скорость ветра в километрах в час.
     """
 
     forecast_date: date
@@ -87,18 +65,10 @@ class ForecastUnavailableError(WeatherServiceError):
 
 def describe_weather_code(weather_code: int) -> str:
     """
-    Преобразует погодный код WMO в описание на русском языке.
-
-    Аргументы:
-        weather_code:
-            Числовой код погодных условий из Open-Meteo.
-
-    Возвращает:
-        Текстовое описание погодных условий.
+    Преобразует погодный код WMO
+    в описание на русском языке.
     """
 
-    # Коды соответствуют таблице Weather Interpretation Codes,
-    # которую использует Open-Meteo.
     descriptions = {
         0: "ясно",
         1: "преимущественно ясно",
@@ -130,8 +100,6 @@ def describe_weather_code(weather_code: int) -> str:
         99: "гроза с сильным градом",
     }
 
-    # Для неизвестного кода возвращаем нейтральное описание,
-    # чтобы приложение не завершилось с ошибкой.
     return descriptions.get(
         weather_code,
         "погодные условия не определены",
@@ -140,60 +108,21 @@ def describe_weather_code(weather_code: int) -> str:
 
 class OpenMeteoWeatherService:
     """
-    Асинхронный клиент прогноза погоды Open-Meteo.
+    Сервис обработки прогноза погоды Open-Meteo.
 
-    Отвечает за:
-        • формирование параметров запроса;
-        • подключение напрямую или через SOCKS5;
-        • проверку HTTP-ответа;
-        • преобразование JSON в DailyWeather.
+    HTTP-запрос выполняет OpenMeteoClient.
+    Сервис проверяет данные и создаёт DailyWeather.
     """
 
     def __init__(
         self,
-        base_url: str,
-        proxy_url: str | None = None,
-        timeout_seconds: int = 30,
+        client: OpenMeteoClient,
     ) -> None:
         """
-        Создаёт экземпляр погодного сервиса.
-
-        Аргументы:
-            base_url:
-                Базовый адрес Forecast API Open-Meteo.
-
-            proxy_url:
-                Необязательный адрес SOCKS5-прокси.
-
-            timeout_seconds:
-                Максимальное время ожидания ответа.
+        Создаёт сервис прогноза погоды.
         """
 
-        # Удаляем завершающий слеш для корректного URL.
-        self._base_url = base_url.rstrip("/")
-
-        # Сохраняем адрес прокси.
-        self._proxy_url = proxy_url
-
-        # Ограничиваем продолжительность сетевого запроса.
-        self._timeout = aiohttp.ClientTimeout(
-            total=timeout_seconds
-        )
-
-    def _create_connector(self) -> aiohttp.BaseConnector:
-        """
-        Создаёт сетевой коннектор для HTTP-сессии.
-        """
-
-        if self._proxy_url:
-            # При локальной разработке направляем запрос
-            # через SOCKS5-прокси Hiddify.
-            return ProxyConnector.from_url(
-                self._proxy_url
-            )
-
-        # На сервере сервис сможет работать напрямую.
-        return aiohttp.TCPConnector()
+        self._client = client
 
     async def get_daily_forecast(
         self,
@@ -204,108 +133,32 @@ class OpenMeteoWeatherService:
     ) -> list[DailyWeather]:
         """
         Получает суточный прогноз на заданный период.
-
-        Аргументы:
-            latitude:
-                Географическая широта города.
-
-            longitude:
-                Географическая долгота города.
-
-            start_date:
-                Начало периода прогноза.
-
-            end_date:
-                Окончание периода прогноза.
-
-        Возвращает:
-            Список объектов DailyWeather.
-
-        Исключения:
-            ValueError:
-                Если даты переданы в неправильном порядке.
-
-            WeatherNetworkError:
-                При ошибке соединения.
-
-            WeatherResponseError:
-                При ошибке или повреждённом ответе API.
-
-            ForecastUnavailableError:
-                Если API не вернул прогноз на заданные даты.
         """
 
-        # Проверяем правильный порядок дат до обращения к API.
         if end_date < start_date:
             raise ValueError(
                 "Дата окончания прогноза не может "
                 "быть раньше даты начала."
             )
 
-        # Запрашиваем только необходимые суточные показатели.
-        params = {
-            "latitude": latitude,
-            "longitude": longitude,
-            "start_date": start_date.isoformat(),
-            "end_date": end_date.isoformat(),
-            "daily": ",".join(
-                [
-                    "weather_code",
-                    "temperature_2m_max",
-                    "temperature_2m_min",
-                    "precipitation_probability_max",
-                    "precipitation_sum",
-                    "wind_speed_10m_max",
-                ]
-            ),
-            # Автоматически выбираем часовой пояс
-            # по переданным координатам.
-            "timezone": "auto",
-            "wind_speed_unit": "kmh",
-        }
-
-        connector = self._create_connector()
-
         try:
-            # Создаём HTTP-сессию только на время запроса.
-            async with aiohttp.ClientSession(
-                connector=connector,
-                timeout=self._timeout,
-                headers={
-                    "Accept": "application/json",
-                },
-            ) as session:
-                async with session.get(
-                    f"{self._base_url}/forecast",
-                    params=params,
-                ) as response:
-                    # Open-Meteo может вернуть JSON с описанием ошибки.
-                    if response.status != 200:
-                        response_text = await response.text()
+            payload = await self._client.get_daily_forecast(
+                latitude=latitude,
+                longitude=longitude,
+                start_date=start_date,
+                end_date=end_date,
+            )
 
-                        raise WeatherResponseError(
-                            "Open-Meteo вернул ошибку "
-                            f"{response.status}: "
-                            f"{response_text[:500]}"
-                        )
-
-                    payload: Any = await response.json()
-
-        except WeatherResponseError:
-            # Наши собственные ошибки передаём выше без изменения.
-            raise
-
-        except (
-            aiohttp.ClientError,
-            TimeoutError,
-            OSError,
-        ) as error:
+        except OpenMeteoNetworkError as error:
             raise WeatherNetworkError(
-                "Не удалось подключиться к Open-Meteo: "
-                f"{error}"
+                str(error)
             ) from error
 
-        # Проверяем верхний уровень ответа.
+        except OpenMeteoResponseError as error:
+            raise WeatherResponseError(
+                str(error)
+            ) from error
+
         if not isinstance(payload, dict):
             raise WeatherResponseError(
                 "Open-Meteo вернул данные "
@@ -319,7 +172,6 @@ class OpenMeteoWeatherService:
                 "Open-Meteo не вернул суточный прогноз."
             )
 
-        # Получаем массивы показателей из ответа.
         times = daily.get("time")
         weather_codes = daily.get("weather_code")
         temperatures_max = daily.get("temperature_2m_max")
@@ -334,7 +186,7 @@ class OpenMeteoWeatherService:
             "wind_speed_10m_max"
         )
 
-        arrays = [
+        arrays: list[Any] = [
             times,
             weather_codes,
             temperatures_max,
@@ -344,14 +196,16 @@ class OpenMeteoWeatherService:
             wind_speeds_max,
         ]
 
-        # Каждый показатель должен быть представлен списком.
         if not all(isinstance(item, list) for item in arrays):
             raise WeatherResponseError(
                 "Open-Meteo вернул неполный прогноз."
             )
 
-        # Все массивы должны содержать одинаковое число дней.
-        lengths = {len(item) for item in arrays}
+        lengths = {
+            len(item)
+            for item in arrays
+            if isinstance(item, list)
+        }
 
         if len(lengths) != 1:
             raise WeatherResponseError(
@@ -365,8 +219,6 @@ class OpenMeteoWeatherService:
 
         forecasts: list[DailyWeather] = []
 
-        # Объединяем значения одного дня
-        # в структурированный объект DailyWeather.
         for index, forecast_date_text in enumerate(times):
             try:
                 weather_code = int(
@@ -414,4 +266,3 @@ class OpenMeteoWeatherService:
             forecasts.append(forecast)
 
         return forecasts
-    

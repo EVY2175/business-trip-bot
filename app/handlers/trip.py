@@ -22,6 +22,8 @@ from aiogram.types import CallbackQuery, Message
 from dotenv import load_dotenv
 
 from app.clients.nominatim_client import NominatimClient
+from app.clients.open_meteo_client import OpenMeteoClient
+from app.formatters import format_weather_forecast
 from app.keyboards.city_selection import (
     build_city_selection_keyboard,
 )
@@ -40,6 +42,10 @@ from app.services.geocoder import (
     NominatimGeocoder,
 )
 from app.services.trip_service import TripService
+from app.services.weather import (
+    OpenMeteoWeatherService,
+    WeatherServiceError,
+)
 from app.states.trip import TripForm
 from app.utils.validators import parse_trip_dates
 
@@ -77,6 +83,22 @@ city_search_service = CitySearchService(
 # Создаём сервис управления командировками.
 trip_service = TripService(
     city_search_service=city_search_service,
+)
+
+
+# Создаём HTTP-клиент Open-Meteo.
+open_meteo_client = OpenMeteoClient(
+    base_url=os.getenv(
+        "OPEN_METEO_BASE_URL",
+        "https://api.open-meteo.com/v1",
+    ),
+    proxy_url=os.getenv("PROXY_URL"),
+)
+
+
+# Создаём погодный сервис.
+weather_service = OpenMeteoWeatherService(
+    client=open_meteo_client,
 )
 
 
@@ -387,7 +409,7 @@ async def confirm_trip_handler(
     state: FSMContext,
 ) -> None:
     """
-    Подтверждает введённые данные командировки.
+    Подтверждает командировку и отправляет прогноз погоды.
     """
 
     await callback.answer()
@@ -395,10 +417,11 @@ async def confirm_trip_handler(
     data = await state.get_data()
 
     city = data["city"]
+    city_display_name = data["city_display_name"]
     country = data.get("country", "")
     region = data.get("region", "")
-    latitude = data["latitude"]
-    longitude = data["longitude"]
+    latitude = float(data["latitude"])
+    longitude = float(data["longitude"])
 
     start_date = datetime.strptime(
         data["start_date"],
@@ -408,8 +431,6 @@ async def confirm_trip_handler(
         data["end_date"],
         "%Y-%m-%d",
     )
-
-    await state.clear()
 
     region_line = (
         f"🗺 {region}\n"
@@ -430,10 +451,42 @@ async def confirm_trip_handler(
             f"{country_line}"
             f"📌 {latitude:.5f}, {longitude:.5f}\n"
             f"📅 {start_date.strftime('%d.%m.%Y')} — "
-            f"{end_date.strftime('%d.%m.%Y')}\n\n"
-            "Следующим этапом подключим прогноз погоды.",
-            reply_markup=main_keyboard,
+            f"{end_date.strftime('%d.%m.%Y')}"
         )
+
+        await callback.message.answer(
+            "🌤 Получаю прогноз погоды..."
+        )
+
+    try:
+        forecasts = await weather_service.get_daily_forecast(
+            latitude=latitude,
+            longitude=longitude,
+            start_date=start_date.date(),
+            end_date=end_date.date(),
+        )
+
+        weather_text = format_weather_forecast(
+            city_name=city_display_name,
+            forecasts=forecasts,
+        )
+
+        if callback.message:
+            await callback.message.answer(
+                weather_text,
+                reply_markup=main_keyboard,
+            )
+
+    except WeatherServiceError:
+        if callback.message:
+            await callback.message.answer(
+                "⚠️ Командировка сохранена, но прогноз погоды "
+                "на выбранные даты сейчас получить не удалось.",
+                reply_markup=main_keyboard,
+            )
+
+    finally:
+        await state.clear()
 
 
 @router.callback_query(
