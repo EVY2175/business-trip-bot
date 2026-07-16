@@ -22,6 +22,12 @@ from app.clients.open_meteo_client import (
     OpenMeteoNetworkError,
     OpenMeteoResponseError,
 )
+from app.clients.overpass_client import (
+    OverpassClient,
+    OverpassClientError,
+    OverpassNetworkError,
+    OverpassResponseError,
+)
 
 # Перечисляем публичные компоненты пакета app.clients.
 __all__ = [
@@ -33,5 +39,9 @@ __all__ = [
     "OpenMeteoClientError",
     "OpenMeteoNetworkError",
     "OpenMeteoResponseError",
+    "OverpassClient",
+    "OverpassClientError",
+    "OverpassNetworkError",
+    "OverpassResponseError",
 
 ]

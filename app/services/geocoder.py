@@ -1,10 +1,10 @@
 """
 =========================================================
-Сервис геокодирования населённых пунктов
+Сервис геокодирования
 
 Назначение:
-Преобразование необработанных ответов Nominatim
-во внутренние модели CityLocation.
+Преобразование ответов Nominatim во внутренние модели
+городов и мест пребывания.
 
 Проект:
 Business Trip Guide
@@ -19,35 +19,28 @@ from app.clients.nominatim_client import (
     NominatimNetworkError,
 )
 from app.models.location import CityLocation
+from app.models.location_context import StayLocation
 
 
 class GeocoderError(Exception):
-    """
-    Базовая ошибка сервиса геокодирования.
-    """
+    """Базовая ошибка сервиса геокодирования."""
 
 
 class GeocoderNetworkError(GeocoderError):
-    """
-    Ошибка подключения к геокодирующему API.
-    """
+    """Ошибка подключения к геокодирующему API."""
 
 
 class GeocoderResponseError(GeocoderError):
-    """
-    Ошибка обработки ответа геокодирующего API.
-    """
+    """Ошибка обработки ответа геокодирующего API."""
+
+
+class PlaceNotFoundError(GeocoderError):
+    """Адрес или место пребывания не найдено."""
 
 
 class NominatimGeocoder:
-    """
-    Сервис геокодирования через Nominatim.
+    """Сервис преобразования результатов Nominatim."""
 
-    HTTP-запросы выполняет NominatimClient.
-    Данный класс только проверяет и преобразует данные.
-    """
-
-    # Типы объектов, которые считаются населёнными пунктами.
     _ALLOWED_LOCATION_TYPES = {
         "city",
         "town",
@@ -60,9 +53,7 @@ class NominatimGeocoder:
         self,
         client: NominatimClient,
     ) -> None:
-        """
-        Создаёт сервис с готовым HTTP-клиентом.
-        """
+        """Создаёт сервис с готовым HTTP-клиентом."""
 
         self._client = client
 
@@ -72,19 +63,13 @@ class NominatimGeocoder:
         country_code: str | None = None,
         limit: int = 10,
     ) -> list[CityLocation]:
-        """
-        Выполняет поиск населённых пунктов по всему миру.
-
-        Ограничение по стране применяется только тогда,
-        когда country_code передан явно.
-        """
+        """Выполняет международный поиск населённых пунктов."""
 
         normalized_query = query.strip()
 
         if len(normalized_query) < 2:
             raise ValueError(
-                "Название города должно содержать "
-                "минимум два символа."
+                "Название города должно содержать минимум два символа."
             )
 
         try:
@@ -94,12 +79,10 @@ class NominatimGeocoder:
                 limit=limit,
                 language="ru",
             )
-
         except NominatimNetworkError as error:
             raise GeocoderNetworkError(
                 f"Не удалось подключиться к Nominatim: {error}"
             ) from error
-
         except NominatimClientError as error:
             raise GeocoderResponseError(
                 f"Nominatim вернул некорректный ответ: {error}"
@@ -108,7 +91,7 @@ class NominatimGeocoder:
         locations: list[CityLocation] = []
 
         for item in payload:
-            location = self._parse_location(
+            location = self._parse_city(
                 item=item,
                 fallback_name=normalized_query,
             )
@@ -118,18 +101,64 @@ class NominatimGeocoder:
 
         return locations
 
+    async def search_stay_location(
+        self,
+        query: str,
+        city_display_name: str,
+        country_code: str | None = None,
+    ) -> StayLocation:
+        """
+        Ищет адрес, гостиницу, офис или место встречи.
+
+        Название города добавляется к пользовательскому запросу,
+        чтобы уменьшить вероятность выбора объекта в другом городе.
+        """
+
+        normalized_query = query.strip()
+
+        if len(normalized_query) < 3:
+            raise ValueError(
+                "Введите минимум три символа."
+            )
+
+        full_query = f"{normalized_query}, {city_display_name}"
+
+        try:
+            payload = await self._client.search_place(
+                query=full_query,
+                country_code=country_code,
+                limit=5,
+                language="ru",
+            )
+        except NominatimNetworkError as error:
+            raise GeocoderNetworkError(
+                f"Не удалось подключиться к Nominatim: {error}"
+            ) from error
+        except NominatimClientError as error:
+            raise GeocoderResponseError(
+                f"Nominatim вернул некорректный ответ: {error}"
+            ) from error
+
+        for item in payload:
+            location = self._parse_stay_location(
+                item=item,
+                fallback_name=normalized_query,
+            )
+
+            if location is not None:
+                return location
+
+        raise PlaceNotFoundError(
+            "Адрес или место пребывания не найдено."
+        )
+
     @classmethod
-    def _parse_location(
+    def _parse_city(
         cls,
         item: dict[str, Any],
         fallback_name: str,
     ) -> CityLocation | None:
-        """
-        Преобразует один ответ Nominatim в CityLocation.
-
-        Точки интереса, улицы, здания, магазины и салоны
-        отбрасываются.
-        """
+        """Преобразует один результат в CityLocation."""
 
         try:
             location_type = str(
@@ -156,18 +185,10 @@ class NominatimGeocoder:
                 or fallback_name
             )
 
-            country = str(
-                address.get("country")
-                or ""
-            )
-
+            country = str(address.get("country") or "")
             country_code = str(
-                address.get("country_code")
-                or ""
+                address.get("country_code") or ""
             ).upper()
-
-            # Nominatim использует разные поля для регионов
-            # в зависимости от страны и структуры адреса.
             region = str(
                 address.get("state")
                 or address.get("region")
@@ -189,7 +210,43 @@ class NominatimGeocoder:
                 osm_id=int(item["osm_id"]),
                 osm_type=str(item["osm_type"]),
             )
+        except (
+            KeyError,
+            TypeError,
+            ValueError,
+        ):
+            return None
 
+    @staticmethod
+    def _parse_stay_location(
+        item: dict[str, Any],
+        fallback_name: str,
+    ) -> StayLocation | None:
+        """Преобразует один результат в StayLocation."""
+
+        try:
+            name = str(
+                item.get("name")
+                or item.get("display_name")
+                or fallback_name
+            ).strip()
+
+            display_name = str(item["display_name"]).strip()
+            location_type = str(
+                item.get("addresstype")
+                or item.get("type")
+                or "place"
+            ).lower()
+
+            return StayLocation(
+                name=name,
+                display_name=display_name,
+                latitude=float(item["lat"]),
+                longitude=float(item["lon"]),
+                location_type=location_type,
+                osm_id=int(item["osm_id"]),
+                osm_type=str(item["osm_type"]),
+            )
         except (
             KeyError,
             TypeError,
